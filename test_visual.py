@@ -39,14 +39,25 @@ class DeepFakeDetector:
         """Load model từ file"""
         print(f"Đang tải model từ: {model_path}")
         
-        # Khởi tạo model với cấu hình đầy đủ
+        # Tự động phát hiện cấu hình từ tên file
+        filename = os.path.basename(model_path).lower()
+        use_gsftm = 'gsftmtrue' in filename
+        use_csmiam = 'csmiamtrue' in filename
+        use_decam = 'decamtrue' in filename
+        
+        print(f"Cấu hình model phát hiện:")
+        print(f"  - GSFTM: {use_gsftm}")
+        print(f"  - CSMIAM: {use_csmiam}")
+        print(f"  - DECAM: {use_decam}")
+        
+        # Khởi tạo model với cấu hình tự động
         model = G2DMNet(
             num_classes=2,
             image_size=(224, 224),
             pretrain=False,
-            use_gsftm=True,
-            use_csmiam=True,
-            use_decam=True
+            use_gsftm=use_gsftm,
+            use_csmiam=use_csmiam,
+            use_decam=use_decam
         ).to(self.device)
         
         # Load weights

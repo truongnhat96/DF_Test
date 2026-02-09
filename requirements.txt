@@ -1,0 +1,25 @@
+# Core Deep Learning
+torch>=2.0.0
+torchvision>=0.15.0
+numpy>=1.24.0
+
+# Data Processing
+Pillow>=9.5.0
+scikit-learn>=1.2.0
+opencv-python>=4.8.0
+
+# Face Detection (dlib)
+dlib>=19.24.0
+cmake>=3.25.0
+
+# Training & Logging
+tensorboard>=2.13.0
+tqdm>=4.65.0
+
+# Google Colab specific
+google-colab
+pydrive
+
+# Utilities
+matplotlib>=3.7.0
+seaborn>=0.12.0

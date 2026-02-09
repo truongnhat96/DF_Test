@@ -17,6 +17,47 @@ from network.DECAM import DECAM, calculate_tf_tp
 from utils.config import get_config
 
 
+# Hàm lưu checkpoint
+def save_checkpoint(epoch, model, optimizer, scheduler, best_metric, checkpoint_path, config=None):
+    """Lưu checkpoint bao gồm model state, optimizer state, scheduler state và epoch hiện tại"""
+    checkpoint = {
+        'epoch': epoch,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'best_metric': best_metric,
+    }
+    if scheduler is not None:
+        checkpoint['scheduler_state_dict'] = scheduler.state_dict()
+    if config is not None:
+        checkpoint['config'] = config
+    
+    torch.save(checkpoint, checkpoint_path)
+    print(f"  💾 Đã lưu checkpoint epoch {epoch + 1} tại: {checkpoint_path}")
+
+
+# Hàm load checkpoint
+def load_checkpoint(checkpoint_path, model, optimizer=None, scheduler=None, device='cuda'):
+    """Load checkpoint và trả về epoch đã train"""
+    if not os.path.exists(checkpoint_path):
+        return 0, 0.0
+    
+    print(f"📥 Đang load checkpoint từ: {checkpoint_path}")
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    
+    model.load_state_dict(checkpoint['model_state_dict'])
+    start_epoch = checkpoint['epoch'] + 1
+    best_metric = checkpoint.get('best_metric', 0.0)
+    
+    if optimizer is not None and 'optimizer_state_dict' in checkpoint:
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+    
+    if scheduler is not None and 'scheduler_state_dict' in checkpoint:
+        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+    
+    print(f"✅ Đã load checkpoint từ epoch {checkpoint['epoch'] + 1}, best_metric={best_metric:.4f}")
+    return start_epoch, best_metric
+
+
 # Thiết lập TensorBoard logger
 def setup_logger(config, stage, suffix=""):
     log_name = f"{stage}_gsftm_{config['use_gsftm']}_csmiam_{config['use_csmiam']}"
@@ -163,14 +204,29 @@ def pretrain_model(config, device):
         config['model_save_dir'],
         f"pretrained_{dataset_tags}_gsftm{'False'}_csmiam{'False'}_decam{'False'}_ratio{config['pretrain_real_ratio']}.pth"
     )
-    best_val_auc = 0.0
-    print(f"\n===== Bắt đầu giai đoạn tiền huấn luyện (đa bộ dữ liệu: {[os.path.basename(p) for p in config['pretrain_datasets']]}) =====")
-    print(
-        f"Cấu hình: Tỷ lệ mẫu thật={config['pretrain_real_ratio']}, GSFTM={'False'}, "
-        f"CSMIAM={'False'}, DECAM={'False'}, Trọng số mất mát={config['contrast_loss_weight']}"
+    
+    # Checkpoint path
+    checkpoint_path = os.path.join(
+        config['model_save_dir'],
+        f"checkpoint_pretrain_{dataset_tags}_latest.pth"
     )
+    
+    # Load checkpoint nếu có và resume_training=True
+    start_epoch = 0
+    best_val_auc = 0.0
+    if config.get('resume_training', False) and os.path.exists(checkpoint_path):
+        start_epoch, best_val_auc = load_checkpoint(
+            checkpoint_path, model, optimizer, scheduler, device
+        )
+        print(f"🔄 Tiếp tục training từ epoch {start_epoch + 1}")
+    else:
+        print(f"\n===== Bắt đầu giai đoạn tiền huấn luyện (đa bộ dữ liệu: {[os.path.basename(p) for p in config['pretrain_datasets']]}) =====")
+        print(
+            f"Cấu hình: Tỷ lệ mẫu thật={config['pretrain_real_ratio']}, GSFTM={'False'}, "
+            f"CSMIAM={'False'}, DECAM={'False'}, Trọng số mất mát={config['contrast_loss_weight']}"
+        )
 
-    for epoch in range(config['pretrain_epochs']):
+    for epoch in range(start_epoch, config['pretrain_epochs']):
         model.train()
         total_loss = 0.0
         total_cls_loss = 0.0
@@ -245,11 +301,22 @@ def pretrain_model(config, device):
         writer.add_scalar('Accuracy/val', val_metrics['accuracy'], epoch)
         writer.add_scalar('AUC/val', val_metrics['auc'], epoch)
 
+        # Lưu checkpoint mỗi epoch
+        save_checkpoint(
+            epoch=epoch,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            best_metric=best_val_auc,
+            checkpoint_path=checkpoint_path,
+            config=config
+        )
+        
         # Lưu mô hình tốt nhất dựa trên AUC tập xác thực
         if val_metrics['auc'] > best_val_auc:
             best_val_auc = val_metrics['auc']
             torch.save(model.state_dict(), model_path)
-            print(f"  Lưu mô hình tiền huấn luyện tốt nhất (AUC={best_val_auc:.4f})")
+            print(f"  💫 Lưu mô hình tiền huấn luyện tốt nhất (AUC={best_val_auc:.4f})")
     writer.close()
     print(f"===== Kết thúc giai đoạn tiền huấn luyện =====")
     return model_path
@@ -368,13 +435,27 @@ def train_model(config, pretrained_model_path, T_f, T_p, device):
         f"best_{os.path.basename(config['train_datasets'][0])}_gsftm{config['use_gsftm']}"
         f"_csmiam{config['use_csmiam']}_decam{config['use_decam']}.pth"
     )
-
+    
+    # Checkpoint path
+    checkpoint_path = os.path.join(
+        config['model_save_dir'],
+        f"checkpoint_train_{os.path.basename(config['train_datasets'][0])}_latest.pth"
+    )
+    
+    # Load checkpoint nếu có và resume_training=True
+    start_epoch = 0
     best_auc = 0.0
-    print(f"\n===== Bắt đầu giai đoạn huấn luyện chính thức (Dữ liệu chính: {[os.path.basename(p) for p in config['train_datasets']]}) =====")
-    print(f"Cấu hình: DECAM={config['use_decam']}, Học suất={config['train_lr']}, "
-          f"Trọng số mất mát đối比={config['contrast_loss_weight']}")
+    if config.get('resume_training', False) and os.path.exists(checkpoint_path):
+        start_epoch, best_auc = load_checkpoint(
+            checkpoint_path, model, optimizer, scheduler, device
+        )
+        print(f"🔄 Tiếp tục training từ epoch {start_epoch + 1}")
+    else:
+        print(f"\n===== Bắt đầu giai đoạn huấn luyện chính thức (Dữ liệu chính: {[os.path.basename(p) for p in config['train_datasets']]}) =====")
+        print(f"Cấu hình: DECAM={config['use_decam']}, Học suất={config['train_lr']}, "
+              f"Trọng số mất mát đối比={config['contrast_loss_weight']}")
 
-    for epoch in range(config['train_epochs']):
+    for epoch in range(start_epoch, config['train_epochs']):
         model.train()
         total_loss = 0.0
         total_cls_loss = 0.0
@@ -452,11 +533,22 @@ def train_model(config, pretrained_model_path, T_f, T_p, device):
         writer.add_scalar('F1/val', val_metrics['f1'], epoch)
         writer.add_scalar('Recall/val', val_metrics['recall'], epoch)
 
+        # Lưu checkpoint mỗi epoch
+        save_checkpoint(
+            epoch=epoch,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            best_metric=best_auc,
+            checkpoint_path=checkpoint_path,
+            config=config
+        )
+        
         # Lưu mô hình tốt nhất
         if val_metrics['auc'] > best_auc:
             best_auc = val_metrics['auc']
             torch.save(model.state_dict(), model_path)
-            print(f"  Lưu mô hình tốt nhất (AUC={best_auc:.4f}, F1={val_metrics['f1']:.4f})")
+            print(f"  💫 Lưu mô hình tốt nhất (AUC={best_auc:.4f}, F1={val_metrics['f1']:.4f})")
             # Dọn dẹp bộ nhớ GPU
             torch.cuda.empty_cache()
             gc.collect()
@@ -591,3 +683,80 @@ if __name__ == '__main__':
     )
 
     print("\nTất cả quy trình huấn luyện đã hoàn thành!")
+
+# ========== COLAB WRAPPER FUNCTIONS ==========
+# Các hàm wrapper đơn giản hóa cho Colab notebook
+
+def run_pretrain(config, device):
+    """
+    Wrapper cho pretrain_model để dễ sử dụng trong Colab
+    Tự động xử lý resume từ checkpoint nếu config['resume_training'] = True
+    
+    Returns:
+        str: Đường dẫn đến pretrained model
+    """
+    return pretrain_model(config, device)
+
+
+def run_train(config, device, pretrained_model_path=None):
+    """
+    Wrapper cho train_model để dễ sử dụng trong Colab
+    Tự động tính DECAM thresholds và chạy training
+    
+    Args:
+        config: Training config
+        device: Device (cuda/cpu)
+        pretrained_model_path: Đường dẫn đến pretrained model (nếu đã có)
+    
+    Returns:
+        str: Đường dẫn đến best model
+    """
+    # Nếu chưa có pretrained model, chạy pretrain trước
+    if pretrained_model_path is None:
+        dataset_tags = "_".join([os.path.basename(p) for p in config['pretrain_datasets'][:2]])
+        pretrained_model_path = os.path.join(
+            config['model_save_dir'],
+            f"pretrained_{dataset_tags}_gsftm{'False'}_csmiam{'False'}_decam{'False'}_ratio{config['pretrain_real_ratio']}.pth"
+        )
+        
+        if not os.path.exists(pretrained_model_path):
+            print("⚠️ Chưa có pretrained model. Vui lòng chạy pretrain trước!")
+            return None
+    
+    # Tính DECAM thresholds
+    T_f, T_p = 7.1436, 0.6930  # Default values
+    if config['use_decam']:
+        T_f, T_p = calculate_decam_thresholds(config, pretrained_model_path, device)
+    
+    # Chạy training
+    best_model_path = train_model(config, pretrained_model_path, T_f, T_p, device)
+    
+    return best_model_path
+
+
+def run_full_training(config, device):
+    """
+    Chạy toàn bộ quy trình: pretrain -> calculate thresholds -> train
+    Wrapper cho train_multiple_datasets
+    
+    Args:
+        config: Training config
+        device: Device (cuda/cpu)
+    
+    Returns:
+        str: Đường dẫn đến best model
+    """
+    os.makedirs(config['model_save_dir'], exist_ok=True)
+    os.makedirs(config['artifact_log_dir'], exist_ok=True)
+    
+    # Pretrain
+    pretrained_path = run_pretrain(config, device)
+    
+    # Train
+    best_model_path = run_train(config, device, pretrained_path)
+    
+    # Evaluate
+    if best_model_path and os.path.exists(best_model_path):
+        evaluate_trained_model(config, best_model_path, device)
+    
+    return best_model_path
